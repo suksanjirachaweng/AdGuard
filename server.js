@@ -335,18 +335,39 @@ async function runAnalysis({ mode, url = "", text = "", imageBase64 = "", imageM
     .slice(0, 16);
 
   const t0 = Date.now();
-  const completion = await client.chat.completions.create({
-    model: OPENROUTER_MODEL,
-    max_tokens: 8192,
-    response_format: {
-      type: "json_schema",
-      json_schema: { name: "analysis", strict: true, schema: ANALYSIS_SCHEMA },
-    },
-    messages: [
-      { role: "system", content: SYSTEM },
-      { role: "user", content: userContent },
-    ],
-  });
+  let completion;
+  try {
+    completion = await client.chat.completions.create({
+      model: OPENROUTER_MODEL,
+      max_tokens: 8192,
+      response_format: {
+        type: "json_schema",
+        json_schema: { name: "analysis", strict: true, schema: ANALYSIS_SCHEMA },
+      },
+      messages: [
+        { role: "system", content: SYSTEM },
+        { role: "user", content: userContent },
+      ],
+    });
+  } catch (apiErr) {
+    const status = apiErr?.status || apiErr?.response?.status;
+    if (status === 401) {
+      const err = new Error("OPENROUTER_API_KEY ไม่ถูกต้องหรือหมดอายุ — กรุณาตรวจสอบ key ที่ openrouter.ai/keys");
+      err.status = 503;
+      throw err;
+    }
+    if (status === 402) {
+      const err = new Error("เครดิต OpenRouter หมด — กรุณาเติมเงินที่ openrouter.ai");
+      err.status = 503;
+      throw err;
+    }
+    if (status === 429) {
+      const err = new Error("OpenRouter rate limit — กรุณารอสักครู่แล้วลองใหม่");
+      err.status = 429;
+      throw err;
+    }
+    throw apiErr;
+  }
 
   const choice = completion.choices?.[0];
   if (!choice) { const err = new Error("ไม่ได้รับผลลัพธ์จาก AI"); err.status = 502; throw err; }
