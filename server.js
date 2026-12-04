@@ -135,12 +135,13 @@ const ANALYSIS_SCHEMA = {
         properties: {
           severity: { type: "string", enum: ["high", "medium"] },
           tag:      { type: "string", description: "ประเภทความผิดสั้นๆ" },
-          claim:    { type: "string", description: "ข้อความโฆษณาที่เข้าข่ายผิด" },
+          claim:    { type: "string", description: "ข้อความโฆษณาที่เข้าข่ายผิดจริงๆ ตัดมาจากเนื้อหา (ห้ามแต่ง)" },
           reason:   { type: "string", description: "เหตุผล/ความผิด" },
           advice:   { type: "string", description: "คำแนะนำการดำเนินการ" },
           laws:     { type: "array", items: { type: "string" }, description: "มาตรากฎหมายที่เกี่ยวข้อง" },
+          yPct:     { type: "integer", description: "ตำแหน่งแนวตั้งโดยประมาณของ claim นี้บนหน้าเว็บ 0=บนสุด 100=ล่างสุด" },
         },
-        required: ["severity", "tag", "claim", "reason", "advice", "laws"],
+        required: ["severity", "tag", "claim", "reason", "advice", "laws", "yPct"],
       },
     },
   },
@@ -381,18 +382,31 @@ async function runAnalysis({ mode, url = "", text = "", imageBase64 = "", imageM
   }
 
   const usedModel = completion.model || OPENROUTER_MODEL;
-  return { result, usedModel, latencyMs, inputHash, promptTokens: usage.prompt_tokens || null, completionTokens: usage.completion_tokens || null, videoTranscript, videoTranscriptMethod };
+
+  // Screenshot capture for URL mode (non-video) via Firecrawl
+  let screenshotUrl = null;
+  if (mode === "link" && url && !isVideoUrl(url) && process.env.FIRECRAWL_API_KEY) {
+    try {
+      const fc = new FirecrawlApp({ apiKey: process.env.FIRECRAWL_API_KEY });
+      const snap = await fc.scrapeUrl(url, { formats: ["screenshot"] });
+      screenshotUrl = snap?.screenshot || null;
+    } catch (err) {
+      console.warn("[screenshot] Firecrawl screenshot failed:", err?.message || err);
+    }
+  }
+
+  return { result, usedModel, latencyMs, inputHash, promptTokens: usage.prompt_tokens || null, completionTokens: usage.completion_tokens || null, videoTranscript, videoTranscriptMethod, screenshotUrl };
 }
 
 app.post("/api/analyze", requireAuth, async (req, res) => {
   try {
     const { mode, url = "", text = "", imageBase64 = "", imageMediaType = "image/jpeg", context = [] } = req.body || {};
-    const { result, usedModel, latencyMs, inputHash, promptTokens, completionTokens, videoTranscript, videoTranscriptMethod } =
+    const { result, usedModel, latencyMs, inputHash, promptTokens, completionTokens, videoTranscript, videoTranscriptMethod, screenshotUrl } =
       await runAnalysis({ mode, url, text, imageBase64, imageMediaType, context });
     const caseId = await store.insertCaseFromAnalysis(result, {
       type: mode, model: usedModel, latencyMs, inputHash, promptTokens, completionTokens,
     });
-    res.json({ ...result, caseId, model: usedModel, latencyMs, inputHash, promptTokens, completionTokens, videoTranscript, videoTranscriptMethod });
+    res.json({ ...result, caseId, model: usedModel, latencyMs, inputHash, promptTokens, completionTokens, videoTranscript, videoTranscriptMethod, screenshotUrl });
   } catch (err) {
     console.error("analyze error:", err?.message || err);
     const status = err?.status || 500;

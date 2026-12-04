@@ -262,6 +262,7 @@ export function AppProvider({ children }) {
                 expertViolationCount: null, inputHash: result.inputHash || null,
                 videoTranscript: result.videoTranscript || null,
                 videoTranscriptMethod: result.videoTranscriptMethod || null,
+                screenshotUrl: result.screenshotUrl || null,
               },
             });
             navigate(pathFor("result") + "/" + encodeURIComponent(id));
