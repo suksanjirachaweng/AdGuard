@@ -261,9 +261,11 @@ function isTikTokUrl(url) {
 
 async function fetchTikTokViaApify(url) {
   if (!process.env.APIFY_API_TOKEN) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25_000);
   try {
     const res = await fetch(
-      `https://api.apify.com/v2/acts/clockworks~tiktok-scraper/run-sync-get-dataset-items?token=${process.env.APIFY_API_TOKEN}&timeout=60`,
+      `https://api.apify.com/v2/acts/clockworks~tiktok-scraper/run-sync-get-dataset-items?token=${process.env.APIFY_API_TOKEN}&timeout=25`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -274,6 +276,7 @@ async function fetchTikTokViaApify(url) {
           shouldDownloadCovers: false,
           shouldDownloadSubtitles: false,
         }),
+        signal: controller.signal,
       }
     );
     if (!res.ok) {
@@ -303,19 +306,22 @@ async function fetchTikTokViaApify(url) {
     if (err.status) throw err;
     console.error("Apify TikTok fetch error:", err?.message || err);
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 
-// Main entry: caption first, Whisper fallback, Apify for TikTok last resort.
+// Main entry: TikTok goes straight to Apify; others try caption → Whisper.
 async function transcribeVideo(url) {
+  if (isTikTokUrl(url)) {
+    const apify = await fetchTikTokViaApify(url);
+    if (apify) return { transcript: apify, method: "apify-tiktok" };
+    return null;
+  }
   const caption = await fetchCaptionsViaYtdlp(url);
   if (caption) return { transcript: caption, method: "caption" };
   const whisper = await transcribeAudioViaWhisper(url);
   if (whisper) return { transcript: whisper, method: "whisper" };
-  if (isTikTokUrl(url)) {
-    const apify = await fetchTikTokViaApify(url);
-    if (apify) return { transcript: apify, method: "apify-tiktok" };
-  }
   return null;
 }
 
