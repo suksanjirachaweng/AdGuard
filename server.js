@@ -6,13 +6,18 @@ import bcrypt from "bcryptjs";
 import multer from "multer";
 import { PDFParse } from "pdf-parse";
 import { createHash } from "crypto";
-import { readFileSync, existsSync } from "fs";
+import { readFileSync, existsSync, writeFileSync, unlinkSync } from "fs";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
+import { execFile } from "child_process";
+import { promisify } from "util";
+import { tmpdir } from "os";
 import FirecrawlApp from "@mendable/firecrawl-js";
 import cron from "node-cron";
 import { createHmac } from "crypto";
 import * as store from "./db.js";
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -71,9 +76,13 @@ function requireAdmin(req, res, next) {
 }
 
 // Wrap async handlers so rejected promises become 500s instead of crashing.
+// If the error has an explicit .status set by our own code, pass the message
+// through; otherwise use a generic message to avoid leaking internals.
 const wrap = (fn) => (req, res) => fn(req, res).catch((err) => {
   console.error("API error:", err?.message || err);
-  res.status(500).json({ error: "เกิดข้อผิดพลาดของฐานข้อมูล" });
+  const status = err?.status || 500;
+  const msg = err?.status ? (err.message || "เกิดข้อผิดพลาด") : "เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์";
+  res.status(status).json({ error: msg });
 });
 
 // ---- Auth routes (public) -----------------------------------------------
@@ -130,12 +139,13 @@ const ANALYSIS_SCHEMA = {
         properties: {
           severity: { type: "string", enum: ["high", "medium"] },
           tag:      { type: "string", description: "ประเภทความผิดสั้นๆ" },
-          claim:    { type: "string", description: "ข้อความโฆษณาที่เข้าข่ายผิด" },
+          claim:    { type: "string", description: "ข้อความโฆษณาที่เข้าข่ายผิดจริงๆ ตัดมาจากเนื้อหา (ห้ามแต่ง)" },
           reason:   { type: "string", description: "เหตุผล/ความผิด" },
           advice:   { type: "string", description: "คำแนะนำการดำเนินการ" },
           laws:     { type: "array", items: { type: "string" }, description: "มาตรากฎหมายที่เกี่ยวข้อง" },
+          yPct:     { type: "integer", description: "ตำแหน่งแนวตั้งโดยประมาณของ claim นี้บนหน้าเว็บ 0=บนสุด 100=ล่างสุด" },
         },
-        required: ["severity", "tag", "claim", "reason", "advice", "laws"],
+        required: ["severity", "tag", "claim", "reason", "advice", "laws", "yPct"],
       },
     },
   },
@@ -152,12 +162,128 @@ const SYSTEM = `คุณคือเครื่องมือ AI ของส
 ให้คะแนน riskScore ตามความรุนแรงและจำนวนความผิด หากไม่พบความผิดให้ riskLevel='clear', violations=[]
 ตอบเป็นภาษาไทยเป็นหลัก (คำเฉพาะอังกฤษได้) และต้องตอบตาม JSON schema ที่กำหนดเท่านั้น`;
 
-// Core Claude call, shared by the manual "ตรวจสอบใหม่" flow and the
-// discovery-lead promotion flow — both just need { mode, url, text,
-// imageBase64, imageMediaType, context } in and an analysis result out.
+// ── Video transcription helpers ──────────────────────────────────────────────
+
+const VIDEO_URL_RE = /(?:youtube\.com\/(?:watch|shorts)|youtu\.be\/|tiktok\.com\/@[^/]+\/video|vm\.tiktok\.com\/|facebook\.com\/(?:[^/]+\/videos|reel|watch)|fb\.watch\/|instagram\.com\/(?:reel|p|tv)\/|twitter\.com\/[^/]+\/status|x\.com\/[^/]+\/status)/i;
+
+function isVideoUrl(url) {
+  return VIDEO_URL_RE.test(url || "");
+}
+
+// Try yt-dlp; return null if binary not found so caller can skip gracefully.
+async function ytdlp(args) {
+  const bin = process.env.YTDLP_BIN || "yt-dlp";
+  try {
+    const { stdout } = await execFileAsync(bin, args, { timeout: 60_000 });
+    return stdout;
+  } catch (err) {
+    if (err.code === "ENOENT") return null; // binary not installed
+    throw err;
+  }
+}
+
+// Step 1: pull auto-generated captions via yt-dlp (no download, free, fast).
+async function fetchCaptionsViaYtdlp(url) {
+  const tmpBase = join(tmpdir(), `adguard-cap-${Date.now()}`);
+  try {
+    // --write-auto-sub writes <tmpBase>.xx.vtt; --skip-download skips video
+    const result = await ytdlp([
+      url,
+      "--write-auto-sub", "--sub-langs", "th,en",
+      "--sub-format", "vtt",
+      "--skip-download",
+      "--no-playlist",
+      "-o", tmpBase,
+      "--quiet",
+    ]);
+    if (result === null) return null; // yt-dlp not installed
+    // Find any .vtt file written
+    const { readdirSync } = await import("fs");
+    const dir = tmpdir();
+    const base = `adguard-cap-${tmpBase.split("-").pop()}`;
+    const files = readdirSync(dir).filter((f) => f.startsWith(`adguard-cap-`) && f.endsWith(".vtt") && f.includes(tmpBase.split("/").pop()));
+    if (!files.length) return null;
+    const vtt = readFileSync(join(dir, files[0]), "utf8");
+    // Clean up
+    for (const f of files) { try { unlinkSync(join(dir, f)); } catch {} }
+    // Parse VTT: strip timestamps, deduplicate adjacent identical lines
+    const lines = vtt.split("\n");
+    const textLines = [];
+    for (const line of lines) {
+      if (!line.trim() || line.startsWith("WEBVTT") || /^\d\d:\d\d/.test(line) || line.startsWith("NOTE")) continue;
+      const clean = line.replace(/<[^>]+>/g, "").trim();
+      if (clean && clean !== textLines[textLines.length - 1]) textLines.push(clean);
+    }
+    return textLines.join(" ").trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+// Step 2 fallback: download audio → Whisper via OpenRouter
+async function transcribeAudioViaWhisper(url) {
+  if (!process.env.OPENROUTER_API_KEY) return null;
+  const tmpAudio = join(tmpdir(), `adguard-audio-${Date.now()}.mp3`);
+  try {
+    const result = await ytdlp([
+      url,
+      "-x", "--audio-format", "mp3", "--audio-quality", "5",
+      "--no-playlist",
+      "-o", tmpAudio,
+      "--quiet",
+    ]);
+    if (result === null) return null;
+    if (!existsSync(tmpAudio)) return null;
+    const whisperClient = new OpenAI({
+      apiKey: process.env.OPENROUTER_API_KEY,
+      baseURL: "https://openrouter.ai/api/v1",
+    });
+    const { createReadStream } = await import("fs");
+    const transcription = await whisperClient.audio.transcriptions.create({
+      file: createReadStream(tmpAudio),
+      model: "openai/whisper-large-v3",
+      language: "th",
+      response_format: "text",
+    });
+    return typeof transcription === "string" ? transcription.trim() : transcription?.text?.trim() || null;
+  } catch (err) {
+    console.error("Whisper transcription error:", err?.message || err);
+    return null;
+  } finally {
+    try { unlinkSync(tmpAudio); } catch {}
+  }
+}
+
+// Main entry: caption first, Whisper fallback, return null if both fail.
+async function transcribeVideo(url) {
+  const caption = await fetchCaptionsViaYtdlp(url);
+  if (caption) return { transcript: caption, method: "caption" };
+  const whisper = await transcribeAudioViaWhisper(url);
+  if (whisper) return { transcript: whisper, method: "whisper" };
+  return null;
+}
+
+// ── Core Claude call ──────────────────────────────────────────────────────────
+// shared by the manual "ตรวจสอบใหม่" flow and the discovery-lead promotion
+// flow — both just need { mode, url, text, imageBase64, imageMediaType,
+// context } in and an analysis result out.
 async function runAnalysis({ mode, url = "", text = "", imageBase64 = "", imageMediaType = "image/jpeg", context = [] }) {
+  // Video transcription: if URL looks like a video clip, transcribe first
+  let videoTranscript = null;
+  let videoTranscriptMethod = null;
+  if (mode !== "image" && url && isVideoUrl(url)) {
+    const result = await transcribeVideo(url);
+    if (result) {
+      videoTranscript = result.transcript;
+      videoTranscriptMethod = result.method;
+      console.log(`[video] transcribed via ${videoTranscriptMethod}, ${videoTranscript.length} chars`);
+    } else {
+      console.warn("[video] transcription skipped — yt-dlp not installed or no captions found");
+    }
+  }
+
   // Auto-enrich: FDA alerts + knowledge base chunks (category-aware)
-  const combinedText = [url, text].filter(Boolean).join(" ").slice(0, 400);
+  const combinedText = [url, text, videoTranscript].filter(Boolean).join(" ").slice(0, 400);
   const keywords = combinedText.match(/[฀-๿a-zA-Z]{3,}/g) || [];
   const [fdaAlerts, knowledgeCtx] = await Promise.all([
     keywords.length ? store.searchAlertsForContext(keywords.slice(0, 6), 3).catch(() => []) : Promise.resolve([]),
@@ -190,10 +316,13 @@ async function runAnalysis({ mode, url = "", text = "", imageBase64 = "", imageM
     userContent.push({ type: "text", text: `วิเคราะห์โฆษณาในรูปภาพนี้ว่ามีการโฆษณาเกินจริงหรือผิดกฎหมายหรือไม่${ctxNote}` });
   } else {
     const subject = url ? `URL/แหล่งที่มา: ${url}\n` : "";
-    const body = text || url || "(ไม่มีเนื้อหา)";
+    const transcriptNote = videoTranscript
+      ? `\n\n[คำพูดในคลิปวิดีโอ — ถอดเสียงโดย ${videoTranscriptMethod === "whisper" ? "Whisper AI" : "auto-caption"}]\n${videoTranscript}`
+      : "";
+    const body = text || (videoTranscript ? "(ดูคำพูดจากคลิปด้านล่าง)" : url || "(ไม่มีเนื้อหา)");
     userContent.push({
       type: "text",
-      text: `วิเคราะห์เนื้อหาโฆษณาต่อไปนี้:\n${subject}เนื้อหา: ${body}${ctxNote}`,
+      text: `วิเคราะห์เนื้อหาโฆษณาต่อไปนี้:\n${subject}เนื้อหา: ${body}${transcriptNote}${ctxNote}`,
     });
   }
 
@@ -210,18 +339,39 @@ async function runAnalysis({ mode, url = "", text = "", imageBase64 = "", imageM
     .slice(0, 16);
 
   const t0 = Date.now();
-  const completion = await client.chat.completions.create({
-    model: OPENROUTER_MODEL,
-    max_tokens: 8192,
-    response_format: {
-      type: "json_schema",
-      json_schema: { name: "analysis", strict: true, schema: ANALYSIS_SCHEMA },
-    },
-    messages: [
-      { role: "system", content: SYSTEM },
-      { role: "user", content: userContent },
-    ],
-  });
+  let completion;
+  try {
+    completion = await client.chat.completions.create({
+      model: OPENROUTER_MODEL,
+      max_tokens: 8192,
+      response_format: {
+        type: "json_schema",
+        json_schema: { name: "analysis", strict: true, schema: ANALYSIS_SCHEMA },
+      },
+      messages: [
+        { role: "system", content: SYSTEM },
+        { role: "user", content: userContent },
+      ],
+    });
+  } catch (apiErr) {
+    const status = apiErr?.status || apiErr?.response?.status;
+    if (status === 401) {
+      const err = new Error("OPENROUTER_API_KEY ไม่ถูกต้องหรือหมดอายุ — กรุณาตรวจสอบ key ที่ openrouter.ai/keys");
+      err.status = 503;
+      throw err;
+    }
+    if (status === 402) {
+      const err = new Error("เครดิต OpenRouter หมด — กรุณาเติมเงินที่ openrouter.ai");
+      err.status = 503;
+      throw err;
+    }
+    if (status === 429) {
+      const err = new Error("OpenRouter rate limit — กรุณารอสักครู่แล้วลองใหม่");
+      err.status = 429;
+      throw err;
+    }
+    throw apiErr;
+  }
 
   const choice = completion.choices?.[0];
   if (!choice) { const err = new Error("ไม่ได้รับผลลัพธ์จาก AI"); err.status = 502; throw err; }
@@ -257,18 +407,31 @@ async function runAnalysis({ mode, url = "", text = "", imageBase64 = "", imageM
   }
 
   const usedModel = completion.model || OPENROUTER_MODEL;
-  return { result, usedModel, latencyMs, inputHash, promptTokens: usage.prompt_tokens || null, completionTokens: usage.completion_tokens || null };
+
+  // Screenshot capture for URL mode (non-video) via Firecrawl
+  let screenshotUrl = null;
+  if (mode === "link" && url && !isVideoUrl(url) && process.env.FIRECRAWL_API_KEY) {
+    try {
+      const fc = new FirecrawlApp({ apiKey: process.env.FIRECRAWL_API_KEY });
+      const snap = await fc.scrapeUrl(url, { formats: ["screenshot"] });
+      screenshotUrl = snap?.screenshot || null;
+    } catch (err) {
+      console.warn("[screenshot] Firecrawl screenshot failed:", err?.message || err);
+    }
+  }
+
+  return { result, usedModel, latencyMs, inputHash, promptTokens: usage.prompt_tokens || null, completionTokens: usage.completion_tokens || null, videoTranscript, videoTranscriptMethod, screenshotUrl };
 }
 
 app.post("/api/analyze", requireAuth, async (req, res) => {
   try {
     const { mode, url = "", text = "", imageBase64 = "", imageMediaType = "image/jpeg", context = [] } = req.body || {};
-    const { result, usedModel, latencyMs, inputHash, promptTokens, completionTokens } =
+    const { result, usedModel, latencyMs, inputHash, promptTokens, completionTokens, videoTranscript, videoTranscriptMethod, screenshotUrl } =
       await runAnalysis({ mode, url, text, imageBase64, imageMediaType, context });
     const caseId = await store.insertCaseFromAnalysis(result, {
       type: mode, model: usedModel, latencyMs, inputHash, promptTokens, completionTokens,
     });
-    res.json({ ...result, caseId, model: usedModel, latencyMs, inputHash, promptTokens, completionTokens });
+    res.json({ ...result, caseId, model: usedModel, latencyMs, inputHash, promptTokens, completionTokens, videoTranscript, videoTranscriptMethod, screenshotUrl });
   } catch (err) {
     console.error("analyze error:", err?.message || err);
     const status = err?.status || 500;
@@ -354,7 +517,10 @@ app.post("/api/leads/:id/collect", requireAuth, wrap(async (req, res) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ startUrls: [{ url: lead.url }], maxCrawlPages: 1, crawlerType: "cheerio" }),
     });
-    if (!r.ok) return res.status(502).json({ error: `Apify ตอบกลับ HTTP ${r.status}` });
+    if (!r.ok) {
+      const hint = r.status === 401 ? " — APIFY_API_TOKEN ไม่ถูกต้อง" : r.status === 429 ? " — rate limit" : "";
+      return res.status(502).json({ error: `Apify ตอบกลับ HTTP ${r.status}${hint}` });
+    }
     items = await r.json();
   } catch (err) {
     return res.status(502).json({ error: "เรียก Apify ไม่สำเร็จ: " + err.message });
@@ -458,7 +624,10 @@ app.post("/api/discovery/run", requireAuth, wrap(async (req, res) => {
         engine: "google", q, gl: "th", hl: "th", num: "10", api_key: process.env.SERPAPI_API_KEY,
       });
       const r = await fetch(url);
-      if (!r.ok) { errors.push(`"${q}": HTTP ${r.status}`); continue; }
+      if (!r.ok) {
+        const hint = r.status === 401 ? " (SERPAPI_API_KEY ไม่ถูกต้อง)" : r.status === 429 ? " (rate limit)" : "";
+        errors.push(`"${q}": HTTP ${r.status}${hint}`); continue;
+      }
       const data = await r.json();
       for (const item of data.organic_results || []) {
         if (!item.link) continue;

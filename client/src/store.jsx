@@ -192,6 +192,7 @@ export function AppProvider({ children }) {
         set({
           viewAnalysis: c.analysis ? {
             ...c.analysis,
+            type: c.type || null,
             model: c.model || null,
             latencyMs: c.latencyMs || null,
             promptTokens: c.promptTokens || null,
@@ -201,6 +202,7 @@ export function AppProvider({ children }) {
             officerOverride: !!c.officerOverride,
             expertViolationCount: c.expertViolationCount ?? null,
             inputHash: c.inputHash || null,
+            screenshotUrl: c.analysis.screenshotUrl || null,
           } : null,
           loadingCase: false,
         });
@@ -254,12 +256,16 @@ export function AppProvider({ children }) {
               analyzing: false, selectedId: id, aiResult: result,
               viewAnalysis: {
                 ...result,
+                type: state.inputMode || null,
                 model: result.model || null,
                 latencyMs: result.latencyMs || null,
                 promptTokens: result.promptTokens || null,
                 completionTokens: result.completionTokens || null,
                 expertRiskLevel: null, expertVerdict: null, officerOverride: false,
                 expertViolationCount: null, inputHash: result.inputHash || null,
+                videoTranscript: result.videoTranscript || null,
+                videoTranscriptMethod: result.videoTranscriptMethod || null,
+                screenshotUrl: result.screenshotUrl || null,
               },
             });
             navigate(pathFor("result") + "/" + encodeURIComponent(id));
@@ -288,7 +294,7 @@ export function AppProvider({ children }) {
     } catch (err) {
       clearInterval(s.timer); s.timer = null;
       set({ analyzing: false, progress: 0, analyzeError: err.message });
-      alert("วิเคราะห์ไม่สำเร็จ: " + err.message + "\n\n(ตรวจสอบว่ารันผ่าน server.js และตั้งค่า ANTHROPIC_API_KEY แล้ว)");
+      alert("วิเคราะห์ไม่สำเร็จ: " + err.message);
     }
   }, [set, navigate, state.analyzing, state.contextItems, state.inputMode, state.linkValue, state.fileText, state.imageBase64, state.imageMediaType, loadCases]);
 

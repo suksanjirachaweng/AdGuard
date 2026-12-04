@@ -5,6 +5,85 @@ import { ctxTypes } from "../lib/data.js";
 import { riskBadge, dimColor } from "../lib/badges.js";
 import { useApp } from "../store.jsx";
 
+// ── Annotated text: highlight violation claims inline ────────────────────────
+const SEV_COLOR = { high: "#c0392b", medium: "#c47d0a" };
+const SEV_BG    = { high: "rgba(192,57,43,.10)", medium: "rgba(196,125,10,.10)" };
+const SEV_BORDER= { high: "#e8b4b0", medium: "#e8d0a0" };
+
+function AnnotatedText({ text, violations, activeIdx, onHover }) {
+  if (!text) return <span style={st("color:#9aa8a1;font-style:italic;")}>—</span>;
+  // Build segments by finding each claim substring in order
+  let segments = [{ text, vIdx: null }];
+  violations.forEach((v, idx) => {
+    if (!v.claim) return;
+    const next = [];
+    for (const seg of segments) {
+      if (seg.vIdx !== null) { next.push(seg); continue; }
+      const pos = seg.text.indexOf(v.claim);
+      if (pos === -1) { next.push(seg); continue; }
+      if (pos > 0) next.push({ text: seg.text.slice(0, pos), vIdx: null });
+      next.push({ text: v.claim, vIdx: idx });
+      const after = seg.text.slice(pos + v.claim.length);
+      if (after) next.push({ text: after, vIdx: null });
+    }
+    segments = next;
+  });
+  return (
+    <>
+      {segments.map((seg, i) => {
+        if (seg.vIdx === null) return <span key={i}>{seg.text}</span>;
+        const v = violations[seg.vIdx];
+        const n = seg.vIdx + 1;
+        const isActive = activeIdx === seg.vIdx;
+        const color = SEV_COLOR[v.severity] || SEV_COLOR.medium;
+        const bg = isActive ? (v.severity === "high" ? "rgba(192,57,43,.18)" : "rgba(196,125,10,.18)") : (SEV_BG[v.severity] || SEV_BG.medium);
+        const border = SEV_BORDER[v.severity] || SEV_BORDER.medium;
+        return (
+          <mark key={i}
+            onMouseEnter={() => onHover(seg.vIdx)}
+            onMouseLeave={() => onHover(null)}
+            style={{ background: bg, border: `1px solid ${border}`, borderRadius: "3px", padding: "1px 2px", cursor: "pointer", transition: "background .15s", position: "relative" }}>
+            {seg.text}
+            <sup style={{ background: color, color: "#fff", fontSize: "9px", fontWeight: 700, padding: "1px 5px", borderRadius: "3px", marginLeft: "3px", verticalAlign: "super", lineHeight: 1, whiteSpace: "nowrap" }}>{n}</sup>
+          </mark>
+        );
+      })}
+    </>
+  );
+}
+
+// ── Annotated screenshot: show page screenshot with floating badges ───────────
+function AnnotatedScreenshot({ screenshotUrl, violations, activeIdx, onHover }) {
+  const [loaded, setLoaded] = useState(false);
+  return (
+    <div style={{ position: "relative", borderRadius: "10px", overflow: "hidden", border: "1px solid #e2e9e5", background: "#f7faf8" }}>
+      <img src={screenshotUrl} alt="หน้าเว็บที่ตรวจสอบ" onLoad={() => setLoaded(true)}
+        style={{ width: "100%", display: "block", opacity: loaded ? 1 : 0, transition: "opacity .3s" }} />
+      {!loaded && <div style={st("height:220px;display:flex;align-items:center;justify-content:center;font-size:12px;color:#9aa8a1;")}>กำลังโหลดภาพ...</div>}
+      {loaded && violations.map((v, i) => {
+        const yPct = Math.min(90, Math.max(5, typeof v.yPct === "number" ? v.yPct : 15 + i * 15));
+        const isActive = activeIdx === i;
+        const color = SEV_COLOR[v.severity] || SEV_COLOR.medium;
+        return (
+          <div key={i}
+            onMouseEnter={() => onHover(i)} onMouseLeave={() => onHover(null)}
+            style={{ position: "absolute", top: yPct + "%", left: "10px", transform: "translateY(-50%)", cursor: "pointer", zIndex: 10, transition: "transform .15s", ...(isActive ? { transform: "translateY(-50%) scale(1.2)" } : {}) }}>
+            <div style={{ background: color, color: "#fff", fontFamily: "'IBM Plex Mono',monospace", fontSize: "11px", fontWeight: 700, width: "22px", height: "22px", borderRadius: "50%", display: "flex", alignItems: "center", justifyContent: "center", boxShadow: `0 2px 8px ${color}80`, border: "2px solid #fff" }}>
+              {i + 1}
+            </div>
+            {isActive && (
+              <div style={{ position: "absolute", left: "28px", top: "50%", transform: "translateY(-50%)", background: "#0f3026", color: "#fff", fontSize: "11px", padding: "5px 10px", borderRadius: "7px", whiteSpace: "nowrap", maxWidth: "220px", lineHeight: 1.4, boxShadow: "0 4px 12px rgba(0,0,0,.25)" }}>
+                <div style={{ fontWeight: 700, marginBottom: "2px" }}>⚠ {v.tag}</div>
+                <div style={{ opacity: 0.85, overflow: "hidden", textOverflow: "ellipsis" }}>{v.claim?.slice(0, 60)}{v.claim?.length > 60 ? "…" : ""}</div>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 // Extracts the law/act name portion before "มาตรา N" so it can be matched
 // against context-item titles/bodies (e.g. "พ.ร.บ.อาหาร พ.ศ. 2522 มาตรา 41 ..."
 // -> "พ.ร.บ.อาหาร พ.ศ. 2522").
@@ -56,6 +135,7 @@ export default function Result() {
   const { state, go, ensureCase, setVerdict, set } = useApp();
   const { id } = useParams();
   const contentRef = useRef(null);
+  const [activeViolation, setActiveViolation] = useState(null);
 
   // Hooks must be at top level — before any early returns
   const ai = state.viewAnalysis || null;
@@ -246,14 +326,60 @@ export default function Result() {
         <div style={st("background:#fff;border:1px solid #e2e9e5;border-radius:13px;padding:20px;")}>
           <div style={st("font-size:13.5px;font-weight:600;color:#16241d;margin-bottom:3px;")}>เนื้อหาที่ตรวจสอบ · Analyzed content</div>
           <div style={st("font-size:11px;color:#7d8e86;font-family:'IBM Plex Mono',monospace;margin-bottom:14px;")}>Vision AI · OCR + claim extraction</div>
-          <div style={st("position:relative;border-radius:11px;overflow:hidden;border:1px solid #e2e9e5;background-image:repeating-linear-gradient(135deg,#eef2f0 0 12px,#e7ede9 12px 24px);height:200px;margin-bottom:16px;")}>
-            <div style={st("position:absolute;top:10px;left:12px;font-family:'IBM Plex Mono',monospace;font-size:10.5px;color:#8a988f;background:rgba(255,255,255,.75);padding:3px 8px;border-radius:5px;")}>{state.fileName || rc.source || "analyzed source"}</div>
-            <div style={st("position:absolute;bottom:10px;right:12px;font-family:'IBM Plex Mono',monospace;font-size:10px;color:#8a988f;background:rgba(255,255,255,.75);padding:3px 8px;border-radius:5px;")}>📌 จุดที่ตรวจพบ</div>
+
+          {/* Screenshot with badges (URL mode + Firecrawl) */}
+          {ai.screenshotUrl ? (
+            <div style={st("margin-bottom:14px;")}>
+              <div style={st("font-size:11px;color:#7d8e86;font-weight:600;margin-bottom:6px;display:flex;align-items:center;gap:6px;")}>
+                📸 ภาพหน้าเว็บที่ตรวจสอบ
+                <span style={st("font-size:10px;color:#9aa8a1;font-family:'IBM Plex Mono',monospace;")}>hover ที่หมายเลขเพื่อดูรายละเอียด</span>
+              </div>
+              <AnnotatedScreenshot
+                screenshotUrl={ai.screenshotUrl}
+                violations={violations}
+                activeIdx={activeViolation}
+                onHover={setActiveViolation}
+              />
+            </div>
+          ) : ai.type === "link" ? (
+            <div style={st("margin-bottom:14px;padding:10px 14px;background:#f7faf8;border:1px dashed #c8d8d0;border-radius:8px;display:flex;align-items:center;gap:8px;")}>
+              <span style={st("font-size:14px;")}>📷</span>
+              <span style={st("font-size:11.5px;color:#7d8e86;")}>ไม่มีภาพ screenshot — ตั้งค่า <code style={st("font-family:'IBM Plex Mono',monospace;background:#eef2f0;padding:1px 5px;border-radius:3px;")}>FIRECRAWL_API_KEY</code> บน Render เพื่อเปิดใช้งาน</span>
+            </div>
+          ) : null}
+
+          {/* Annotated extracted text — always shown */}
+          <div style={st("font-size:11px;color:#7d8e86;font-weight:600;margin-bottom:8px;display:flex;align-items:center;gap:10px;")}>
+            ข้อความที่สกัดได้ · Extracted copy
+            {violations.length > 0 && (
+              <span style={st("font-size:10px;color:#7d8e86;font-family:'IBM Plex Mono',monospace;background:#f1f5f3;padding:2px 8px;border-radius:5px;")}>
+                ตัวเลข = จุดผิด · hover เพื่อดู
+              </span>
+            )}
           </div>
-          <div style={st("font-size:11px;color:#7d8e86;font-weight:600;margin-bottom:8px;")}>ข้อความที่สกัดได้ · Extracted copy</div>
-          <div style={st("font-size:14px;line-height:2.1;color:#39473f;background:#f9fbfa;border:1px solid #eef2f0;border-radius:10px;padding:16px;")}>
-            <span style={st("color:#39473f;white-space:pre-wrap;")}>{ai.extractedText}</span>
+          <div style={st("font-size:13.5px;line-height:2.1;color:#39473f;background:#f9fbfa;border:1px solid #eef2f0;border-radius:10px;padding:16px;")}>
+            <AnnotatedText
+              text={ai.extractedText}
+              violations={violations}
+              activeIdx={activeViolation}
+              onHover={setActiveViolation}
+            />
           </div>
+
+          {/* Violation legend chips */}
+          {violations.length > 0 && (
+            <div style={st("display:flex;flex-wrap:wrap;gap:6px;margin-top:12px;")}>
+              {violations.map((v, i) => (
+                <div key={i}
+                  onMouseEnter={() => setActiveViolation(i)}
+                  onMouseLeave={() => setActiveViolation(null)}
+                  style={{ display: "flex", alignItems: "center", gap: "5px", background: activeViolation === i ? (v.severity === "high" ? "#fdecea" : "#fdf4e3") : "#f7faf8", border: `1px solid ${SEV_BORDER[v.severity] || "#e2e9e5"}`, borderRadius: "7px", padding: "4px 9px", cursor: "pointer", transition: "background .15s", fontSize: "11px", color: "#39473f" }}>
+                  <span style={{ background: SEV_COLOR[v.severity] || "#7d8e86", color: "#fff", fontWeight: 700, fontSize: "9px", width: "16px", height: "16px", borderRadius: "50%", display: "inline-flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>{i + 1}</span>
+                  {v.tag}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
 
         <div style={st("display:flex;flex-direction:column;gap:16px;")}>
@@ -294,7 +420,10 @@ export default function Result() {
           <span style={st("background:#fdecea;color:#c0392b;font-size:12px;font-weight:600;padding:2px 10px;border-radius:20px;")}>{violations.length} รายการ</span>
         </div>
         {violations.map((v) => (
-          <div key={v.n} style={st("padding:20px 22px;border-bottom:1px solid #f3f6f4;display:grid;grid-template-columns:34px 1fr;gap:16px;")}>
+          <div key={v.n}
+            onMouseEnter={() => setActiveViolation(v.n - 1)}
+            onMouseLeave={() => setActiveViolation(null)}
+            style={st("padding:20px 22px;border-bottom:1px solid #f3f6f4;display:grid;grid-template-columns:34px 1fr;gap:16px;" + (activeViolation === v.n - 1 ? "background:#fffaf9;" : ""))}>
             <div style={st(v.sev === "high" ? numHigh : numMed)}>{v.n}</div>
             <div>
               <div style={st("display:flex;align-items:center;gap:10px;margin-bottom:10px;flex-wrap:wrap;")}>
@@ -328,6 +457,22 @@ export default function Result() {
           </div>
         ))}
       </div>
+
+      {/* VIDEO TRANSCRIPT */}
+      {ai.videoTranscript && (
+        <div style={st("background:#fff;border:1px solid #e2e9e5;border-radius:13px;overflow:hidden;margin-top:16px;")}>
+          <div style={st("padding:16px 22px;border-bottom:1px solid #eef2f0;display:flex;align-items:center;gap:10px;")}>
+            <span style={st("font-size:15px;")}>🎬</span>
+            <span style={st("font-size:14px;font-weight:600;color:#16241d;")}>คำพูดในคลิปวิดีโอ · Video Transcript</span>
+            <span style={st("font-size:11px;color:#7d8e86;font-family:'IBM Plex Mono',monospace;padding:2px 8px;border:1px solid #d8e2dc;border-radius:9px;")}>
+              {ai.videoTranscriptMethod === "whisper" ? "Whisper AI" : "auto-caption"}
+            </span>
+          </div>
+          <div style={st("padding:18px 22px;")}>
+            <p style={st("font-size:13px;color:#39473f;line-height:1.75;white-space:pre-wrap;margin:0;")}>{ai.videoTranscript}</p>
+          </div>
+        </div>
+      )}
 
       {/* EXPERT VERDICT */}
       <div style={st("background:#fff;border:1px solid #e2e9e5;border-radius:13px;padding:20px 22px;margin-top:16px;")}>
