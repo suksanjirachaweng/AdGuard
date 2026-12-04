@@ -254,12 +254,68 @@ async function transcribeAudioViaWhisper(url) {
   }
 }
 
-// Main entry: caption first, Whisper fallback, return null if both fail.
+// Step 3 fallback for TikTok: use Apify clockworks/tiktok-scraper to get video description.
+function isTikTokUrl(url) {
+  return /tiktok\.com\/@[^/]+\/video|vm\.tiktok\.com\//i.test(url || "");
+}
+
+async function fetchTikTokViaApify(url) {
+  if (!process.env.APIFY_API_TOKEN) return null;
+  try {
+    const res = await fetch(
+      `https://api.apify.com/v2/acts/clockworks~tiktok-scraper/run-sync-get-dataset-items?token=${process.env.APIFY_API_TOKEN}&timeout=60`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          postURLs: [url],
+          maxPostsPerPage: 1,
+          shouldDownloadVideos: false,
+          shouldDownloadCovers: false,
+          shouldDownloadSubtitles: false,
+        }),
+      }
+    );
+    if (!res.ok) {
+      const body = await res.text().catch(() => "");
+      if (res.status === 401) {
+        const e = new Error("APIFY_API_TOKEN ไม่ถูกต้องหรือหมดอายุ — กรุณาตรวจสอบ token ที่ apify.com");
+        e.status = 503; throw e;
+      }
+      if (res.status === 429) {
+        const e = new Error("Apify rate limit — กรุณารอสักครู่แล้วลองใหม่");
+        e.status = 429; throw e;
+      }
+      console.error("Apify TikTok error:", res.status, body.slice(0, 200));
+      return null;
+    }
+    const items = await res.json();
+    if (!Array.isArray(items) || !items.length) return null;
+    const item = items[0];
+    const parts = [];
+    if (item.text) parts.push(item.text);
+    if (item.authorMeta?.name) parts.push(`ผู้โพสต์: ${item.authorMeta.name}`);
+    if (Array.isArray(item.hashtags) && item.hashtags.length) {
+      parts.push(item.hashtags.map((h) => `#${h.name || h}`).join(" "));
+    }
+    return parts.join("\n").trim() || null;
+  } catch (err) {
+    if (err.status) throw err;
+    console.error("Apify TikTok fetch error:", err?.message || err);
+    return null;
+  }
+}
+
+// Main entry: caption first, Whisper fallback, Apify for TikTok last resort.
 async function transcribeVideo(url) {
   const caption = await fetchCaptionsViaYtdlp(url);
   if (caption) return { transcript: caption, method: "caption" };
   const whisper = await transcribeAudioViaWhisper(url);
   if (whisper) return { transcript: whisper, method: "whisper" };
+  if (isTikTokUrl(url)) {
+    const apify = await fetchTikTokViaApify(url);
+    if (apify) return { transcript: apify, method: "apify-tiktok" };
+  }
   return null;
 }
 
