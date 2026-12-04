@@ -76,9 +76,13 @@ function requireAdmin(req, res, next) {
 }
 
 // Wrap async handlers so rejected promises become 500s instead of crashing.
+// If the error has an explicit .status set by our own code, pass the message
+// through; otherwise use a generic message to avoid leaking internals.
 const wrap = (fn) => (req, res) => fn(req, res).catch((err) => {
   console.error("API error:", err?.message || err);
-  res.status(500).json({ error: "เกิดข้อผิดพลาดของฐานข้อมูล" });
+  const status = err?.status || 500;
+  const msg = err?.status ? (err.message || "เกิดข้อผิดพลาด") : "เกิดข้อผิดพลาดภายในเซิร์ฟเวอร์";
+  res.status(status).json({ error: msg });
 });
 
 // ---- Auth routes (public) -----------------------------------------------
@@ -513,7 +517,10 @@ app.post("/api/leads/:id/collect", requireAuth, wrap(async (req, res) => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ startUrls: [{ url: lead.url }], maxCrawlPages: 1, crawlerType: "cheerio" }),
     });
-    if (!r.ok) return res.status(502).json({ error: `Apify ตอบกลับ HTTP ${r.status}` });
+    if (!r.ok) {
+      const hint = r.status === 401 ? " — APIFY_API_TOKEN ไม่ถูกต้อง" : r.status === 429 ? " — rate limit" : "";
+      return res.status(502).json({ error: `Apify ตอบกลับ HTTP ${r.status}${hint}` });
+    }
     items = await r.json();
   } catch (err) {
     return res.status(502).json({ error: "เรียก Apify ไม่สำเร็จ: " + err.message });
@@ -617,7 +624,10 @@ app.post("/api/discovery/run", requireAuth, wrap(async (req, res) => {
         engine: "google", q, gl: "th", hl: "th", num: "10", api_key: process.env.SERPAPI_API_KEY,
       });
       const r = await fetch(url);
-      if (!r.ok) { errors.push(`"${q}": HTTP ${r.status}`); continue; }
+      if (!r.ok) {
+        const hint = r.status === 401 ? " (SERPAPI_API_KEY ไม่ถูกต้อง)" : r.status === 429 ? " (rate limit)" : "";
+        errors.push(`"${q}": HTTP ${r.status}${hint}`); continue;
+      }
       const data = await r.json();
       for (const item of data.organic_results || []) {
         if (!item.link) continue;
