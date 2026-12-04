@@ -6,13 +6,18 @@ import bcrypt from "bcryptjs";
 import multer from "multer";
 import { PDFParse } from "pdf-parse";
 import { createHash } from "crypto";
-import { readFileSync, existsSync } from "fs";
+import { readFileSync, existsSync, writeFileSync, unlinkSync } from "fs";
 import { fileURLToPath } from "url";
 import { dirname, join } from "path";
+import { execFile } from "child_process";
+import { promisify } from "util";
+import { tmpdir } from "os";
 import FirecrawlApp from "@mendable/firecrawl-js";
 import cron from "node-cron";
 import { createHmac } from "crypto";
 import * as store from "./db.js";
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -152,12 +157,125 @@ const SYSTEM = `คุณคือเครื่องมือ AI ของส
 ให้คะแนน riskScore ตามความรุนแรงและจำนวนความผิด หากไม่พบความผิดให้ riskLevel='clear', violations=[]
 ตอบเป็นภาษาไทยเป็นหลัก (คำเฉพาะอังกฤษได้) และต้องตอบตาม JSON schema ที่กำหนดเท่านั้น`;
 
-// Core Claude call, shared by the manual "ตรวจสอบใหม่" flow and the
-// discovery-lead promotion flow — both just need { mode, url, text,
-// imageBase64, imageMediaType, context } in and an analysis result out.
+// ── Video transcription helpers ──────────────────────────────────────────────
+
+const VIDEO_URL_RE = /(?:youtube\.com\/(?:watch|shorts)|youtu\.be\/|tiktok\.com\/@[^/]+\/video|vm\.tiktok\.com\/|facebook\.com\/(?:[^/]+\/videos|reel|watch)|fb\.watch\/|instagram\.com\/(?:reel|p|tv)\/|twitter\.com\/[^/]+\/status|x\.com\/[^/]+\/status)/i;
+
+function isVideoUrl(url) {
+  return VIDEO_URL_RE.test(url || "");
+}
+
+// Try yt-dlp; return null if binary not found so caller can skip gracefully.
+async function ytdlp(args) {
+  const bin = process.env.YTDLP_BIN || "yt-dlp";
+  try {
+    const { stdout } = await execFileAsync(bin, args, { timeout: 60_000 });
+    return stdout;
+  } catch (err) {
+    if (err.code === "ENOENT") return null; // binary not installed
+    throw err;
+  }
+}
+
+// Step 1: pull auto-generated captions via yt-dlp (no download, free, fast).
+async function fetchCaptionsViaYtdlp(url) {
+  const tmpBase = join(tmpdir(), `adguard-cap-${Date.now()}`);
+  try {
+    // --write-auto-sub writes <tmpBase>.xx.vtt; --skip-download skips video
+    const result = await ytdlp([
+      url,
+      "--write-auto-sub", "--sub-langs", "th,en",
+      "--sub-format", "vtt",
+      "--skip-download",
+      "--no-playlist",
+      "-o", tmpBase,
+      "--quiet",
+    ]);
+    if (result === null) return null; // yt-dlp not installed
+    // Find any .vtt file written
+    const { readdirSync } = await import("fs");
+    const dir = tmpdir();
+    const base = `adguard-cap-${tmpBase.split("-").pop()}`;
+    const files = readdirSync(dir).filter((f) => f.startsWith(`adguard-cap-`) && f.endsWith(".vtt") && f.includes(tmpBase.split("/").pop()));
+    if (!files.length) return null;
+    const vtt = readFileSync(join(dir, files[0]), "utf8");
+    // Clean up
+    for (const f of files) { try { unlinkSync(join(dir, f)); } catch {} }
+    // Parse VTT: strip timestamps, deduplicate adjacent identical lines
+    const lines = vtt.split("\n");
+    const textLines = [];
+    for (const line of lines) {
+      if (!line.trim() || line.startsWith("WEBVTT") || /^\d\d:\d\d/.test(line) || line.startsWith("NOTE")) continue;
+      const clean = line.replace(/<[^>]+>/g, "").trim();
+      if (clean && clean !== textLines[textLines.length - 1]) textLines.push(clean);
+    }
+    return textLines.join(" ").trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+// Step 2 fallback: download audio → Whisper API
+async function transcribeAudioViaWhisper(url) {
+  if (!process.env.OPENAI_API_KEY) return null;
+  const tmpAudio = join(tmpdir(), `adguard-audio-${Date.now()}.mp3`);
+  try {
+    const result = await ytdlp([
+      url,
+      "-x", "--audio-format", "mp3", "--audio-quality", "5",
+      "--no-playlist",
+      "-o", tmpAudio,
+      "--quiet",
+    ]);
+    if (result === null) return null;
+    if (!existsSync(tmpAudio)) return null;
+    const whisperClient = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+    const { createReadStream } = await import("fs");
+    const transcription = await whisperClient.audio.transcriptions.create({
+      file: createReadStream(tmpAudio),
+      model: "whisper-1",
+      language: "th",
+      response_format: "text",
+    });
+    return typeof transcription === "string" ? transcription.trim() : transcription?.text?.trim() || null;
+  } catch (err) {
+    console.error("Whisper transcription error:", err?.message || err);
+    return null;
+  } finally {
+    try { unlinkSync(tmpAudio); } catch {}
+  }
+}
+
+// Main entry: caption first, Whisper fallback, return null if both fail.
+async function transcribeVideo(url) {
+  const caption = await fetchCaptionsViaYtdlp(url);
+  if (caption) return { transcript: caption, method: "caption" };
+  const whisper = await transcribeAudioViaWhisper(url);
+  if (whisper) return { transcript: whisper, method: "whisper" };
+  return null;
+}
+
+// ── Core Claude call ──────────────────────────────────────────────────────────
+// shared by the manual "ตรวจสอบใหม่" flow and the discovery-lead promotion
+// flow — both just need { mode, url, text, imageBase64, imageMediaType,
+// context } in and an analysis result out.
 async function runAnalysis({ mode, url = "", text = "", imageBase64 = "", imageMediaType = "image/jpeg", context = [] }) {
+  // Video transcription: if URL looks like a video clip, transcribe first
+  let videoTranscript = null;
+  let videoTranscriptMethod = null;
+  if (mode !== "image" && url && isVideoUrl(url)) {
+    const result = await transcribeVideo(url);
+    if (result) {
+      videoTranscript = result.transcript;
+      videoTranscriptMethod = result.method;
+      console.log(`[video] transcribed via ${videoTranscriptMethod}, ${videoTranscript.length} chars`);
+    } else {
+      console.warn("[video] transcription skipped — yt-dlp not installed or no captions found");
+    }
+  }
+
   // Auto-enrich: FDA alerts + knowledge base chunks (category-aware)
-  const combinedText = [url, text].filter(Boolean).join(" ").slice(0, 400);
+  const combinedText = [url, text, videoTranscript].filter(Boolean).join(" ").slice(0, 400);
   const keywords = combinedText.match(/[฀-๿a-zA-Z]{3,}/g) || [];
   const [fdaAlerts, knowledgeCtx] = await Promise.all([
     keywords.length ? store.searchAlertsForContext(keywords.slice(0, 6), 3).catch(() => []) : Promise.resolve([]),
@@ -190,10 +308,13 @@ async function runAnalysis({ mode, url = "", text = "", imageBase64 = "", imageM
     userContent.push({ type: "text", text: `วิเคราะห์โฆษณาในรูปภาพนี้ว่ามีการโฆษณาเกินจริงหรือผิดกฎหมายหรือไม่${ctxNote}` });
   } else {
     const subject = url ? `URL/แหล่งที่มา: ${url}\n` : "";
-    const body = text || url || "(ไม่มีเนื้อหา)";
+    const transcriptNote = videoTranscript
+      ? `\n\n[คำพูดในคลิปวิดีโอ — ถอดเสียงโดย ${videoTranscriptMethod === "whisper" ? "Whisper AI" : "auto-caption"}]\n${videoTranscript}`
+      : "";
+    const body = text || (videoTranscript ? "(ดูคำพูดจากคลิปด้านล่าง)" : url || "(ไม่มีเนื้อหา)");
     userContent.push({
       type: "text",
-      text: `วิเคราะห์เนื้อหาโฆษณาต่อไปนี้:\n${subject}เนื้อหา: ${body}${ctxNote}`,
+      text: `วิเคราะห์เนื้อหาโฆษณาต่อไปนี้:\n${subject}เนื้อหา: ${body}${transcriptNote}${ctxNote}`,
     });
   }
 
@@ -257,18 +378,18 @@ async function runAnalysis({ mode, url = "", text = "", imageBase64 = "", imageM
   }
 
   const usedModel = completion.model || OPENROUTER_MODEL;
-  return { result, usedModel, latencyMs, inputHash, promptTokens: usage.prompt_tokens || null, completionTokens: usage.completion_tokens || null };
+  return { result, usedModel, latencyMs, inputHash, promptTokens: usage.prompt_tokens || null, completionTokens: usage.completion_tokens || null, videoTranscript, videoTranscriptMethod };
 }
 
 app.post("/api/analyze", requireAuth, async (req, res) => {
   try {
     const { mode, url = "", text = "", imageBase64 = "", imageMediaType = "image/jpeg", context = [] } = req.body || {};
-    const { result, usedModel, latencyMs, inputHash, promptTokens, completionTokens } =
+    const { result, usedModel, latencyMs, inputHash, promptTokens, completionTokens, videoTranscript, videoTranscriptMethod } =
       await runAnalysis({ mode, url, text, imageBase64, imageMediaType, context });
     const caseId = await store.insertCaseFromAnalysis(result, {
       type: mode, model: usedModel, latencyMs, inputHash, promptTokens, completionTokens,
     });
-    res.json({ ...result, caseId, model: usedModel, latencyMs, inputHash, promptTokens, completionTokens });
+    res.json({ ...result, caseId, model: usedModel, latencyMs, inputHash, promptTokens, completionTokens, videoTranscript, videoTranscriptMethod });
   } catch (err) {
     console.error("analyze error:", err?.message || err);
     const status = err?.status || 500;

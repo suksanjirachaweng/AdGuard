@@ -260,6 +260,8 @@ export function AppProvider({ children }) {
                 completionTokens: result.completionTokens || null,
                 expertRiskLevel: null, expertVerdict: null, officerOverride: false,
                 expertViolationCount: null, inputHash: result.inputHash || null,
+                videoTranscript: result.videoTranscript || null,
+                videoTranscriptMethod: result.videoTranscriptMethod || null,
               },
             });
             navigate(pathFor("result") + "/" + encodeURIComponent(id));

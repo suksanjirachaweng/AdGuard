@@ -329,6 +329,22 @@ export default function Result() {
         ))}
       </div>
 
+      {/* VIDEO TRANSCRIPT */}
+      {ai.videoTranscript && (
+        <div style={st("background:#fff;border:1px solid #e2e9e5;border-radius:13px;overflow:hidden;margin-top:16px;")}>
+          <div style={st("padding:16px 22px;border-bottom:1px solid #eef2f0;display:flex;align-items:center;gap:10px;")}>
+            <span style={st("font-size:15px;")}>🎬</span>
+            <span style={st("font-size:14px;font-weight:600;color:#16241d;")}>คำพูดในคลิปวิดีโอ · Video Transcript</span>
+            <span style={st("font-size:11px;color:#7d8e86;font-family:'IBM Plex Mono',monospace;padding:2px 8px;border:1px solid #d8e2dc;border-radius:9px;")}>
+              {ai.videoTranscriptMethod === "whisper" ? "Whisper AI" : "auto-caption"}
+            </span>
+          </div>
+          <div style={st("padding:18px 22px;")}>
+            <p style={st("font-size:13px;color:#39473f;line-height:1.75;white-space:pre-wrap;margin:0;")}>{ai.videoTranscript}</p>
+          </div>
+        </div>
+      )}
+
       {/* EXPERT VERDICT */}
       <div style={st("background:#fff;border:1px solid #e2e9e5;border-radius:13px;padding:20px 22px;margin-top:16px;")}>
         <div style={st("display:flex;align-items:center;gap:10px;margin-bottom:16px;")}>
