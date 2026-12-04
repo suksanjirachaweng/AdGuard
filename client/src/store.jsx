@@ -291,7 +291,7 @@ export function AppProvider({ children }) {
     } catch (err) {
       clearInterval(s.timer); s.timer = null;
       set({ analyzing: false, progress: 0, analyzeError: err.message });
-      alert("วิเคราะห์ไม่สำเร็จ: " + err.message + "\n\n(ตรวจสอบว่ารันผ่าน server.js และตั้งค่า ANTHROPIC_API_KEY แล้ว)");
+      alert("วิเคราะห์ไม่สำเร็จ: " + err.message + "\n\n(ตรวจสอบว่าตั้งค่า OPENROUTER_API_KEY แล้ว หรือลอง logout แล้ว login ใหม่)");
     }
   }, [set, navigate, state.analyzing, state.contextItems, state.inputMode, state.linkValue, state.fileText, state.imageBase64, state.imageMediaType, loadCases]);
 
