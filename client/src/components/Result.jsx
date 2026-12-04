@@ -328,7 +328,7 @@ export default function Result() {
           <div style={st("font-size:11px;color:#7d8e86;font-family:'IBM Plex Mono',monospace;margin-bottom:14px;")}>Vision AI · OCR + claim extraction</div>
 
           {/* Screenshot with badges (URL mode + Firecrawl) */}
-          {ai.screenshotUrl && (
+          {ai.screenshotUrl ? (
             <div style={st("margin-bottom:14px;")}>
               <div style={st("font-size:11px;color:#7d8e86;font-weight:600;margin-bottom:6px;display:flex;align-items:center;gap:6px;")}>
                 📸 ภาพหน้าเว็บที่ตรวจสอบ
@@ -341,7 +341,12 @@ export default function Result() {
                 onHover={setActiveViolation}
               />
             </div>
-          )}
+          ) : ai.type === "link" ? (
+            <div style={st("margin-bottom:14px;padding:10px 14px;background:#f7faf8;border:1px dashed #c8d8d0;border-radius:8px;display:flex;align-items:center;gap:8px;")}>
+              <span style={st("font-size:14px;")}>📷</span>
+              <span style={st("font-size:11.5px;color:#7d8e86;")}>ไม่มีภาพ screenshot — ตั้งค่า <code style={st("font-family:'IBM Plex Mono',monospace;background:#eef2f0;padding:1px 5px;border-radius:3px;")}>FIRECRAWL_API_KEY</code> บน Render เพื่อเปิดใช้งาน</span>
+            </div>
+          ) : null}
 
           {/* Annotated extracted text — always shown */}
           <div style={st("font-size:11px;color:#7d8e86;font-weight:600;margin-bottom:8px;display:flex;align-items:center;gap:10px;")}>

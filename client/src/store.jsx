@@ -192,6 +192,7 @@ export function AppProvider({ children }) {
         set({
           viewAnalysis: c.analysis ? {
             ...c.analysis,
+            type: c.type || null,
             model: c.model || null,
             latencyMs: c.latencyMs || null,
             promptTokens: c.promptTokens || null,
@@ -201,6 +202,7 @@ export function AppProvider({ children }) {
             officerOverride: !!c.officerOverride,
             expertViolationCount: c.expertViolationCount ?? null,
             inputHash: c.inputHash || null,
+            screenshotUrl: c.analysis.screenshotUrl || null,
           } : null,
           loadingCase: false,
         });
@@ -254,6 +256,7 @@ export function AppProvider({ children }) {
               analyzing: false, selectedId: id, aiResult: result,
               viewAnalysis: {
                 ...result,
+                type: state.inputMode || null,
                 model: result.model || null,
                 latencyMs: result.latencyMs || null,
                 promptTokens: result.promptTokens || null,
