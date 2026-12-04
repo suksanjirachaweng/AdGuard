@@ -215,9 +215,9 @@ async function fetchCaptionsViaYtdlp(url) {
   }
 }
 
-// Step 2 fallback: download audio → Whisper API
+// Step 2 fallback: download audio → Whisper via OpenRouter
 async function transcribeAudioViaWhisper(url) {
-  if (!process.env.OPENAI_API_KEY) return null;
+  if (!process.env.OPENROUTER_API_KEY) return null;
   const tmpAudio = join(tmpdir(), `adguard-audio-${Date.now()}.mp3`);
   try {
     const result = await ytdlp([
@@ -229,11 +229,14 @@ async function transcribeAudioViaWhisper(url) {
     ]);
     if (result === null) return null;
     if (!existsSync(tmpAudio)) return null;
-    const whisperClient = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+    const whisperClient = new OpenAI({
+      apiKey: process.env.OPENROUTER_API_KEY,
+      baseURL: "https://openrouter.ai/api/v1",
+    });
     const { createReadStream } = await import("fs");
     const transcription = await whisperClient.audio.transcriptions.create({
       file: createReadStream(tmpAudio),
-      model: "whisper-1",
+      model: "openai/whisper-large-v3",
       language: "th",
       response_format: "text",
     });
