@@ -256,7 +256,8 @@ except Exception as e:
     sys.stderr.write(str(e) + '\\n')
     print('[]')
 `;
-    const { stdout } = await execFileAsync("python3", ["-c", script, videoId], { timeout: 20000 });
+    const { stdout, stderr } = await execFileAsync("python3", ["-c", script, videoId], { timeout: 20000 });
+    if (stderr && stderr.trim()) console.error("[youtube-transcript-api] python stderr:", stderr.trim());
     const entries = JSON.parse(stdout.trim());
     if (!Array.isArray(entries) || !entries.length) return null;
     const segments = entries.map((e) => ({ start: e.start, text: e.text.replace(/\n/g, " ").trim() }));
