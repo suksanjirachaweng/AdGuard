@@ -231,7 +231,7 @@ export default function Result() {
   // arrays — fall back to empty rather than crashing the whole page.
   const riskDims = (Array.isArray(ai.riskDims) ? ai.riskDims : []).map((r) => ({ name: r.name, pct: r.pct, label: r.label, color: dimColor(r.pct) }));
   const findings = Array.isArray(ai.findings) ? ai.findings : [];
-  const violations = (Array.isArray(ai.violations) ? ai.violations : []).map((v, i) => ({ n: i + 1, sev: v.severity, tag: v.tag, claim: v.claim, reason: v.reason, advice: v.advice, laws: Array.isArray(v.laws) ? v.laws : [] }));
+  const violations = (Array.isArray(ai.violations) ? ai.violations : []).map((v, i) => ({ n: i + 1, sev: v.severity, tag: v.tag, claim: v.claim, reason: v.reason, advice: v.advice, laws: Array.isArray(v.laws) ? v.laws : [], videoTimestamp: v.videoTimestamp || "", transcriptSnippet: v.transcriptSnippet || "" }));
 
   const today = new Date().toLocaleDateString("th-TH", { year: "numeric", month: "long", day: "numeric" });
 
@@ -432,8 +432,34 @@ export default function Result() {
               </div>
               <div style={st("background:#fdf4f2;border-left:3px solid #d64545;border-radius:0 8px 8px 0;padding:11px 14px;margin-bottom:13px;")}>
                 <div style={st("font-size:10.5px;color:#a9760e;font-weight:600;margin-bottom:3px;")}>ข้อความที่พบ</div>
-                <div style={st("font-size:14px;color:#16241d;font-weight:600;font-style:italic;")}>“{v.claim}”</div>
+                <div style={st("font-size:14px;color:#16241d;font-weight:600;font-style:italic;")}>&ldquo;{v.claim}&rdquo;</div>
               </div>
+              {/* Video timestamp + transcript snippet */}
+              {v.videoTimestamp && (
+                <div style={st("background:#f0f7ff;border:1px solid #c5dcf5;border-radius:8px;padding:12px 14px;margin-bottom:13px;")}>
+                  <div style={st("display:flex;align-items:center;gap:8px;margin-bottom:8px;")}>
+                    <span style={st("font-size:13px;")}>🎬</span>
+                    <span style={st("font-size:11px;color:#2c5a8a;font-weight:600;")}>พบในคลิปวิดีโอ</span>
+                    <a
+                      href={ai.source && /youtube|youtu\.be/i.test(ai.source)
+                        ? ai.source.replace(/[?&]t=\d+/, "") + (ai.source.includes("?") ? "&" : "?") + "t=" + (() => { const [m,s] = v.videoTimestamp.split(":"); return (+m)*60+(+s||0); })()
+                        : ai.source || "#"}
+                      target="_blank" rel="noopener noreferrer"
+                      style={st("display:inline-flex;align-items:center;gap:4px;font-size:12px;font-weight:700;color:#fff;background:#e53935;padding:3px 10px;border-radius:12px;text-decoration:none;font-family:'IBM Plex Mono',monospace;")}>
+                      ▶ {v.videoTimestamp}
+                    </a>
+                  </div>
+                  {v.transcriptSnippet && (
+                    <div style={st("font-size:12.5px;color:#39473f;line-height:1.65;background:#fff;border-radius:5px;padding:8px 10px;")}>
+                      {v.transcriptSnippet.split(new RegExp(`(${v.claim.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "i")).map((part, pi) =>
+                        part.toLowerCase() === v.claim.toLowerCase()
+                          ? <mark key={pi} style={st("background:#ffe082;color:#7d4e00;font-weight:600;border-radius:3px;padding:0 2px;")}>{part}</mark>
+                          : <span key={pi}>{part}</span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
               <div style={st("display:grid;grid-template-columns:1fr 1fr;gap:16px;")}>
                 <div>
                   <div style={st("font-size:11px;color:#7d8e86;font-weight:600;margin-bottom:5px;")}>⚖ เหตุผล / ความผิด</div>

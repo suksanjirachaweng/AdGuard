@@ -265,6 +265,7 @@ export function AppProvider({ children }) {
                 expertViolationCount: null, inputHash: result.inputHash || null,
                 videoTranscript: result.videoTranscript || null,
                 videoTranscriptMethod: result.videoTranscriptMethod || null,
+                videoSegments: result.videoSegments || null,
                 screenshotUrl: result.screenshotUrl || null,
               },
             });
