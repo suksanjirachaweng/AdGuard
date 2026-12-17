@@ -261,7 +261,8 @@ except (TranscriptsDisabled, NoTranscriptFound):
     const segments = entries.map((e) => ({ start: e.start, text: e.text.replace(/\n/g, " ").trim() }));
     const text = segments.map((s) => s.text).join(" ").trim();
     return text ? { text, segments } : null;
-  } catch {
+  } catch (err) {
+    console.error("[youtube-transcript-api] error:", err?.message || err);
     return null;
   }
 }
