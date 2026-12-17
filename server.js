@@ -234,6 +234,39 @@ async function fetchCaptionsViaYtdlp(url) {
   }
 }
 
+// Step 1b fallback: youtube-transcript-api (Python) — works on cloud IPs better than yt-dlp.
+// Returns {text, segments:[{start,text}]} or null.
+async function fetchCaptionsViaYoutubeTranscriptApi(url) {
+  try {
+    const videoIdMatch = url.match(/(?:v=|youtu\.be\/)([A-Za-z0-9_-]{11})/);
+    if (!videoIdMatch) return null;
+    const videoId = videoIdMatch[1];
+    const { execFile } = await import("child_process");
+    const { promisify } = await import("util");
+    const execFileAsync = promisify(execFile);
+    const script = `
+import json, sys
+from youtube_transcript_api import YouTubeTranscriptApi
+from youtube_transcript_api._errors import TranscriptsDisabled, NoTranscriptFound
+vid = sys.argv[1]
+try:
+    t = YouTubeTranscriptApi.get_transcript(vid, languages=['th','th-TH','en','en-US'])
+    print(json.dumps(t))
+except (TranscriptsDisabled, NoTranscriptFound):
+    print('[]')
+`;
+    const { stdout } = await execFileAsync("python3", ["-c", script, videoId], { timeout: 20000 });
+    const entries = JSON.parse(stdout.trim());
+    if (!Array.isArray(entries) || !entries.length) return null;
+    const segments = entries.map((e) => ({ start: e.start, text: e.text.replace(/\n/g, " ").trim() }));
+    const text = segments.map((s) => s.text).join(" ").trim();
+    return text ? { text, segments } : null;
+  } catch (err) {
+    console.error("[youtube-transcript-api] error:", err?.message || err);
+    return null;
+  }
+}
+
 // Step 2 fallback: download audio → Whisper via OpenRouter
 async function transcribeAudioViaWhisper(url) {
   if (!process.env.OPENROUTER_API_KEY) return null;
@@ -351,7 +384,8 @@ async function transcribeVideo(url) {
     if (apify) return { transcript: apify, method: "apify-tiktok", segments: null };
     return null;
   }
-  const caption = await fetchCaptionsViaYtdlp(url);
+  const caption = await fetchCaptionsViaYtdlp(url)
+    || await fetchCaptionsViaYoutubeTranscriptApi(url);
   if (caption) return { transcript: caption.text, method: "caption", segments: caption.segments };
   const whisper = await transcribeAudioViaWhisper(url);
   if (whisper) return { transcript: whisper, method: "whisper", segments: null };
