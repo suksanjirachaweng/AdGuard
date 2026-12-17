@@ -137,15 +137,17 @@ const ANALYSIS_SCHEMA = {
       items: {
         type: "object", additionalProperties: false,
         properties: {
-          severity: { type: "string", enum: ["high", "medium"] },
-          tag:      { type: "string", description: "ประเภทความผิดสั้นๆ" },
-          claim:    { type: "string", description: "ข้อความโฆษณาที่เข้าข่ายผิดจริงๆ ตัดมาจากเนื้อหา (ห้ามแต่ง)" },
-          reason:   { type: "string", description: "เหตุผล/ความผิด" },
-          advice:   { type: "string", description: "คำแนะนำการดำเนินการ" },
-          laws:     { type: "array", items: { type: "string" }, description: "มาตรากฎหมายที่เกี่ยวข้อง" },
-          yPct:     { type: "integer", description: "ตำแหน่งแนวตั้งโดยประมาณของ claim นี้บนหน้าเว็บ 0=บนสุด 100=ล่างสุด" },
+          severity:         { type: "string", enum: ["high", "medium"] },
+          tag:              { type: "string", description: "ประเภทความผิดสั้นๆ" },
+          claim:            { type: "string", description: "ข้อความโฆษณาที่เข้าข่ายผิดจริงๆ ตัดมาจากเนื้อหา (ห้ามแต่ง)" },
+          reason:           { type: "string", description: "เหตุผล/ความผิด" },
+          advice:           { type: "string", description: "คำแนะนำการดำเนินการ" },
+          laws:             { type: "array", items: { type: "string" }, description: "มาตรากฎหมายที่เกี่ยวข้อง" },
+          yPct:             { type: "integer", description: "ตำแหน่งแนวตั้งโดยประมาณของ claim นี้บนหน้าเว็บ 0=บนสุด 100=ล่างสุด" },
+          videoTimestamp:   { type: "string", description: "เวลาในคลิปวิดีโอที่พบความผิด เช่น '1:23' — ใส่สตริงว่างถ้าไม่ใช่คลิปหรือไม่ทราบเวลา" },
+          transcriptSnippet:{ type: "string", description: "ข้อความถอดเสียงรอบๆ ช่วงเวลาที่พบความผิด (ประมาณ 1-2 ประโยค) — ใส่สตริงว่างถ้าไม่ใช่คลิป" },
         },
-        required: ["severity", "tag", "claim", "reason", "advice", "laws", "yPct"],
+        required: ["severity", "tag", "claim", "reason", "advice", "laws", "yPct", "videoTimestamp", "transcriptSnippet"],
       },
     },
   },
@@ -182,7 +184,29 @@ async function ytdlp(args) {
   }
 }
 
+// Parse VTT content → {text, segments:[{start,text}]} with deduplication.
+function parseVtt(vtt) {
+  const lines = vtt.split("\n");
+  const segments = [];
+  let currentStart = null;
+  for (const line of lines) {
+    const tsMatch = line.match(/^(\d{2}):(\d{2}):(\d{2})\.(\d{3})\s+-->/);
+    if (tsMatch) {
+      currentStart = +tsMatch[1] * 3600 + +tsMatch[2] * 60 + +tsMatch[3] + +tsMatch[4] / 1000;
+    } else if (currentStart !== null && line.trim() && !line.startsWith("WEBVTT") && !line.startsWith("NOTE")) {
+      const clean = line.replace(/<[^>]+>/g, "").trim();
+      if (clean) { segments.push({ start: currentStart, text: clean }); currentStart = null; }
+    } else if (!line.trim()) {
+      currentStart = null;
+    }
+  }
+  // Deduplicate adjacent identical text
+  const deduped = segments.filter((s, i) => i === 0 || s.text !== segments[i - 1].text);
+  return { text: deduped.map((s) => s.text).join(" ").trim(), segments: deduped };
+}
+
 // Step 1: pull auto-generated captions via yt-dlp (no download, free, fast).
+// Returns {text, segments:[{start,text}]} or null.
 async function fetchCaptionsViaYtdlp(url) {
   const tmpBase = join(tmpdir(), `adguard-cap-${Date.now()}`);
   try {
@@ -197,24 +221,14 @@ async function fetchCaptionsViaYtdlp(url) {
       "--quiet",
     ]);
     if (result === null) return null; // yt-dlp not installed
-    // Find any .vtt file written
     const { readdirSync } = await import("fs");
     const dir = tmpdir();
-    const base = `adguard-cap-${tmpBase.split("-").pop()}`;
-    const files = readdirSync(dir).filter((f) => f.startsWith(`adguard-cap-`) && f.endsWith(".vtt") && f.includes(tmpBase.split("/").pop()));
+    const files = readdirSync(dir).filter((f) => f.endsWith(".vtt") && f.includes(tmpBase.split("/").pop()));
     if (!files.length) return null;
     const vtt = readFileSync(join(dir, files[0]), "utf8");
-    // Clean up
     for (const f of files) { try { unlinkSync(join(dir, f)); } catch {} }
-    // Parse VTT: strip timestamps, deduplicate adjacent identical lines
-    const lines = vtt.split("\n");
-    const textLines = [];
-    for (const line of lines) {
-      if (!line.trim() || line.startsWith("WEBVTT") || /^\d\d:\d\d/.test(line) || line.startsWith("NOTE")) continue;
-      const clean = line.replace(/<[^>]+>/g, "").trim();
-      if (clean && clean !== textLines[textLines.length - 1]) textLines.push(clean);
-    }
-    return textLines.join(" ").trim() || null;
+    const parsed = parseVtt(vtt);
+    return parsed.text ? parsed : null;
   } catch {
     return null;
   }
@@ -311,17 +325,36 @@ async function fetchTikTokViaApify(url) {
   }
 }
 
+// Format timestamped segments → string with [M:SS] markers every ~30 s for the AI prompt.
+function formatTranscriptForAI(segments) {
+  if (!segments || !segments.length) return "";
+  let out = "";
+  let lastMark = -30;
+  for (const seg of segments) {
+    const s = Math.floor(seg.start);
+    if (s - lastMark >= 30) {
+      const mm = Math.floor(s / 60);
+      const ss = String(s % 60).padStart(2, "0");
+      out += `[${mm}:${ss}] `;
+      lastMark = s;
+    }
+    out += seg.text + " ";
+  }
+  return out.trim();
+}
+
 // Main entry: TikTok goes straight to Apify; others try caption → Whisper.
+// Returns {transcript, method, segments?} or null.
 async function transcribeVideo(url) {
   if (isTikTokUrl(url)) {
     const apify = await fetchTikTokViaApify(url);
-    if (apify) return { transcript: apify, method: "apify-tiktok" };
+    if (apify) return { transcript: apify, method: "apify-tiktok", segments: null };
     return null;
   }
   const caption = await fetchCaptionsViaYtdlp(url);
-  if (caption) return { transcript: caption, method: "caption" };
+  if (caption) return { transcript: caption.text, method: "caption", segments: caption.segments };
   const whisper = await transcribeAudioViaWhisper(url);
-  if (whisper) return { transcript: whisper, method: "whisper" };
+  if (whisper) return { transcript: whisper, method: "whisper", segments: null };
   return null;
 }
 
@@ -333,11 +366,13 @@ async function runAnalysis({ mode, url = "", text = "", imageBase64 = "", imageM
   // Video transcription: if URL looks like a video clip, transcribe first
   let videoTranscript = null;
   let videoTranscriptMethod = null;
+  let videoSegments = null;
   if (mode !== "image" && url && isVideoUrl(url)) {
     const result = await transcribeVideo(url);
     if (result) {
       videoTranscript = result.transcript;
       videoTranscriptMethod = result.method;
+      videoSegments = result.segments || null;
       console.log(`[video] transcribed via ${videoTranscriptMethod}, ${videoTranscript.length} chars`);
     } else {
       console.warn("[video] transcription skipped — yt-dlp not installed or no captions found");
@@ -378,8 +413,11 @@ async function runAnalysis({ mode, url = "", text = "", imageBase64 = "", imageM
     userContent.push({ type: "text", text: `วิเคราะห์โฆษณาในรูปภาพนี้ว่ามีการโฆษณาเกินจริงหรือผิดกฎหมายหรือไม่${ctxNote}` });
   } else {
     const subject = url ? `URL/แหล่งที่มา: ${url}\n` : "";
-    const transcriptNote = videoTranscript
-      ? `\n\n[คำพูดในคลิปวิดีโอ — ถอดเสียงโดย ${videoTranscriptMethod === "whisper" ? "Whisper AI" : "auto-caption"}]\n${videoTranscript}`
+    const transcriptForAI = videoSegments
+      ? formatTranscriptForAI(videoSegments)
+      : (videoTranscript || "");
+    const transcriptNote = transcriptForAI
+      ? `\n\n[คำพูดในคลิปวิดีโอ — ถอดเสียงโดย ${videoTranscriptMethod === "whisper" ? "Whisper AI" : "auto-caption"} — ตัวเลขในวงเล็บ [M:SS] คือเวลาในคลิป]\n${transcriptForAI}\n\nหมายเหตุ: ถ้าพบความผิดในคลิป ให้ระบุ videoTimestamp เป็นเวลาในคลิปที่ใกล้เคียงที่สุด เช่น '1:23' และ transcriptSnippet เป็นข้อความถอดเสียงรอบๆ ช่วงเวลานั้น`
       : "";
     const body = text || (videoTranscript ? "(ดูคำพูดจากคลิปด้านล่าง)" : url || "(ไม่มีเนื้อหา)");
     userContent.push({
@@ -482,18 +520,18 @@ async function runAnalysis({ mode, url = "", text = "", imageBase64 = "", imageM
     }
   }
 
-  return { result, usedModel, latencyMs, inputHash, promptTokens: usage.prompt_tokens || null, completionTokens: usage.completion_tokens || null, videoTranscript, videoTranscriptMethod, screenshotUrl };
+  return { result, usedModel, latencyMs, inputHash, promptTokens: usage.prompt_tokens || null, completionTokens: usage.completion_tokens || null, videoTranscript, videoTranscriptMethod, videoSegments, screenshotUrl };
 }
 
 app.post("/api/analyze", requireAuth, async (req, res) => {
   try {
     const { mode, url = "", text = "", imageBase64 = "", imageMediaType = "image/jpeg", context = [] } = req.body || {};
-    const { result, usedModel, latencyMs, inputHash, promptTokens, completionTokens, videoTranscript, videoTranscriptMethod, screenshotUrl } =
+    const { result, usedModel, latencyMs, inputHash, promptTokens, completionTokens, videoTranscript, videoTranscriptMethod, videoSegments, screenshotUrl } =
       await runAnalysis({ mode, url, text, imageBase64, imageMediaType, context });
     const caseId = await store.insertCaseFromAnalysis(result, {
       type: mode, model: usedModel, latencyMs, inputHash, promptTokens, completionTokens,
     });
-    res.json({ ...result, caseId, model: usedModel, latencyMs, inputHash, promptTokens, completionTokens, videoTranscript, videoTranscriptMethod, screenshotUrl });
+    res.json({ ...result, caseId, model: usedModel, latencyMs, inputHash, promptTokens, completionTokens, videoTranscript, videoTranscriptMethod, videoSegments, screenshotUrl });
   } catch (err) {
     console.error("analyze error:", err?.message || err);
     const status = err?.status || 500;
