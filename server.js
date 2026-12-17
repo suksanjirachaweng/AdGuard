@@ -247,12 +247,13 @@ async function fetchCaptionsViaYoutubeTranscriptApi(url) {
     const script = `
 import json, sys
 from youtube_transcript_api import YouTubeTranscriptApi
-from youtube_transcript_api._errors import TranscriptsDisabled, NoTranscriptFound
 vid = sys.argv[1]
 try:
-    t = YouTubeTranscriptApi.get_transcript(vid, languages=['th','th-TH','en','en-US'])
-    print(json.dumps(t))
-except (TranscriptsDisabled, NoTranscriptFound):
+    api = YouTubeTranscriptApi()
+    t = api.fetch(vid, languages=['th','th-TH','en','en-US'])
+    print(json.dumps([{'text': s.text, 'start': s.start, 'duration': s.duration} for s in t]))
+except Exception as e:
+    sys.stderr.write(str(e) + '\\n')
     print('[]')
 `;
     const { stdout } = await execFileAsync("python3", ["-c", script, videoId], { timeout: 20000 });
